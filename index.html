@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#05080d">
+<title>Gold Board</title>
+<style>
+body{margin:0;background:#05080d;color:#dfe6ee;font-family:system-ui,sans-serif;padding:12px}
+.card{background:#0d141d;border:1px solid #1b2a3a;border-radius:12px;padding:12px;margin-bottom:10px}
+.big{font-size:34px;font-weight:700}.sell{color:#ff4d4d}.buy{color:#2ee66b}.mut{color:#7f93a8;font-size:12px}
+.v{display:inline-block;padding:4px 8px;margin:2px;border-radius:6px;font-size:12px;background:#1b2a3a}
+.v.s{background:#7a1f1f}.v.b{background:#17673a}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{padding:5px;text-align:right;border-bottom:1px solid #1b2a3a}
+button{background:#1b6dff;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:14px;margin:3px}
+.bar{height:10px;background:#1b2a3a;border-radius:6px;overflow:hidden}.bar div{height:100%;width:0}
+</style></head><body>
+<div class="card"><div class="mut" id="status">Connecting...</div>
+<div class="big" id="price">--</div><div id="sig" class="big">WAIT</div>
+<div class="bar"><div id="bar"></div></div><div class="mut" id="vt"></div></div>
+<div class="card"><div id="votes"></div></div>
+<div class="card"><div id="lv" class="mut">No signal</div></div>
+<div class="card">
+<button onclick="runBT()">Run backtest</button>
+<button onclick="resetAll()">Reset data</button>
+<button onclick="exportCSV()">Export trades</button>
+<div class="mut" id="fw"></div></div>
+<div class="card"><b>Backtest per lot (stored candles)</b>
+<table><tr><th>Lot<th>Trades<th>Win%<th>Profit<th>Loss<th>Net<th>MaxDD</tr><tbody id="btt"></tbody></table>
+<div class="mut" id="btinfo"></div></div>
+<script>
+const NEED=6, OZ=100, SPREAD=0.30, LOTS=[0.01,0.05,0.1,0.16,0.5,1.0], FT_LOT=0.16;
+const SL_ATR=1.5, TP1=1.0, TP2=2.0, TP3=3.0, CANDLE_MS=300000;
+let candles=JSON.parse(localStorage.getItem('candles')||'[]');
+let ft=JSON.parse(localStorage.getItem('ft')||'[]');
+let openT=JSON.parse(localStorage.getItem('openT')||'null');
+let price=null, cur=null;
+
+function save(){localStorage.setItem('candles',JSON.stringify(candles.slice(-5000)));
+localStorage.setItem('ft',JSON.stringify(ft));localStorage.setItem('openT',JSON.stringify(openT));}
+
+function ema(a,n){const k=2/(n+1);let o=[],p=a[0];for(let i=0;i<a.length;i++){p=i?a[i]*k+p*(1-k):a[0];o.push(p)}return o}
+function sma(a,n,i){if(i<n-1)return null;let s=0;for(let j=i-n+1;j<=i;j++)s+=a[j];return s/n}
+function sd(a,n,i){const m=sma(a,n,i);if(m===null)return null;let s=0;for(let j=i-n+1;j<=i;j++)s+=(a[j]-m)**2;return Math.sqrt(s/n)}
+function rsi(c,n=14){let o=[];for(let i=0;i<c.length;i++){if(i<n){o.push(null);continue}
+let u=0,d=0;for(let j=i-n+1;j<=i;j++){const x=c[j]-c[j-1];if(x>0)u+=x;else d-=x}
+o.push(d===0?100:100-100/(1+u/d))}return o}
+function atrArr(h,l,c,n=14){let tr=[];for(let i=0;i<c.length;i++){
+tr.push(i?Math.max(h[i]-l[i],Math.abs(h[i]-c[i-1]),Math.abs(l[i]-c[i-1])):h[i]-l[i])}
+return tr.map((_,i)=>sma(tr,n,i))}
+function votesAt(C,i,E){
+  const c=C.c,h=C.h,l=C.l,v={};
+  v['Trend']=Math.sign(E.e20[i]-E.e50[i]);
+  v['EMA fast']=Math.sign(c[i]-E.e9[i]);
+  v['EMA slow']=Math.sign(c[i]-E.e100[i]);
+  const r=E.rsi[i];v['RSI']=r===null?0:(r>55?1:r<45?-1:0);
+  v['MACD']=Math.sign(E.macd[i]-E.sig[i]);
+  const m=sma(c,20,i),s=sd(c,20,i);
+  v['Bollinger']=m===null?0:(c[i]>m+s?1:c[i]<m-s?-1:0);
+  if(i>=20){let hh=-1e9,ll=1e9;for(let j=i-20;j<i;j++){hh=Math.max(hh,h[j]);ll=Math.min(ll,l[j])}
+    v['Breakout']=c[i]>hh?1:c[i]<ll?-1:0}else v['Breakout']=0;
+  if(i>=50){let hi=-1e9,lo=1e9;for(let j=i-49;j<=i;j++){hi=Math.max(hi,h[j]);lo=Math.min(lo,l[j])}
+    const f=(c[i]-lo)/(hi-lo);v['Fibo']=f>0.618?1:f<0.382?-1:0}else v['Fibo']=0;
+  const a=E.atr[i],am=sma(E.atr.map(x=>x||0),50,i);
+  v['Volatility']=(a&&am&&a>am&&i>=3)?Math.sign(c[i]-c[i-3]):0;
+  return v;
+}
+function prep(C){const e12=ema(C.c,12),e26=ema(C.c,26);const macd=e12.map((x,i)=>x-e26[i]);
+ return {e9:ema(C.c,9),e20:ema(C.c,20),e50:ema(C.c,50),e100:ema(C.c,100),rsi:rsi(C.c),
+ macd,sig:ema(macd,9),atr:atrArr(C.h,C.l,C.c)}}
+function cols(arr){return {o:arr.map(x=>x.o),h:arr.map(x=>x.h),l:arr.map(x=>x.l),c:arr.map(x=>x.c)}}
+function count(v){let b=0,s=0;for(const k in v){if(v[k]>0)b++;else if(v[k]<0)s++}return {b,s}}
+function sideOf(n){return n.s>=NEED?'SELL':n.b>=NEED?'BUY':null}
+function levels(side,p,a){const d=side==='BUY'?-1:1;
+ return {entry:p,tp1:p-d*a*TP1,tp2:p-d*a*TP2,tp3:p-d*a*TP3,sl:p+d*a*SL_ATR}}
+
+function backtest(lot){
+  if(candles.length<150)return null;
+  const C=cols(candles),E=prep(C);let trades=[],i=110;
+  while(i<candles.length-1){
+    const n=count(votesAt(C,i,E)),side=sideOf(n);
+    if(!side||!E.atr[i]){i++;continue}
+    const lv=levels(side,C.c[i],E.atr[i]),sg=side==='BUY'?1:-1;
+    let rem=1,pnl=0,j=i+1,tps=[lv.tp1,lv.tp2,lv.tp3];
+    while(j<candles.length&&rem>0.001){
+      const hitSL=side==='BUY'?C.l[j]<=lv.sl:C.h[j]>=lv.sl;
+      if(hitSL){pnl+=rem*sg*(lv.sl-lv.entry);rem=0;break}
+      while(tps.length&&(side==='BUY'?C.h[j]>=tps[0]:C.l[j]<=tps[0])){pnl+=(1/3)*sg*(tps.shift()-lv.entry);rem-=1/3}
+      j++}
+    trades.push((pnl-SPREAD)*OZ*lot);i=j+1}
+  if(!trades.length)return {lot,n:0,w:0,p:0,l:0,net:0,dd:0};
+  let eq=0,pk=0,dd=0,p=0,l=0,w=0;
+  trades.forEach(t=>{eq+=t;pk=Math.max(pk,eq);dd=Math.min(dd,eq-pk);if(t>0){p+=t;w++}else l+=t});
+  return {lot,n:trades.length,w:w/trades.length*100,p,l,net:p+l,dd}}
+function runBT(){
+  const rows=LOTS.map(backtest);
+  document.getElementById('btinfo').textContent=candles.length<150?
+   'Need at least 150 candles ('+candles.length+' stored). Keep this page open, candles build every 5 minutes.':
+   'Based on '+candles.length+' stored 5-minute candles.';
+  document.getElementById('btt').innerHTML=rows.filter(Boolean).map(r=>
+   '<tr><td>'+r.lot+'<td>'+r.n+'<td>'+r.w.toFixed(1)+'<td>'+r.p.toFixed(2)+'<td>'+r.l.toFixed(2)+'<td>'+r.net.toFixed(2)+'<td>'+r.dd.toFixed(2)+'</tr>').join('')}
+
+function ftCheck(p){
+  if(!openT)return;const sg=openT.side==='BUY'?1:-1,cost=SPREAD*OZ*FT_LOT;
+  let res=null,px=null;
+  if((p-openT.sl)*sg<=0){res='SL';px=openT.sl}else if((p-openT.tp1)*sg>=0){res='TP1';px=openT.tp1}
+  if(res){ft.push({time:openT.time,side:openT.side,entry:openT.entry,result:res,money:(px-openT.entry)*sg*OZ*FT_LOT-cost});
+   openT=null;save();showFT()}}
+function showFT(){const el=document.getElementById('fw');
+ if(!ft.length){el.textContent='Forward test: no closed trades yet';return}
+ const w=ft.filter(t=>t.money>0).length,net=ft.reduce((a,t)=>a+t.money,0);
+ el.textContent='Forward test (lot '+FT_LOT+'): '+ft.length+' trades, win '+(w/ft.length*100).toFixed(1)+'%, net '+net.toFixed(2)}
+function exportCSV(){let s='time,side,entry,result,money\n'+ft.map(t=>[t.time,t.side,t.entry.toFixed(2),t.result,t.money.toFixed(2)].join(',')).join('\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([s],{type:'text/csv'}));a.download='forward_test.csv';a.click()}
+function resetAll(){if(confirm('Delete all stored candles and trades?')){candles=[];ft=[];openT=null;cur=null;save();runBT();showFT()}}
+
+async function fetchPrice(){
+  try{const r=await fetch('https://api.gold-api.com/price/XAU',{cache:'no-store'});
+   const j=await r.json();price=j.price;
+   document.getElementById('status').textContent='Live | updated '+new Date().toLocaleTimeString()+' | candles '+candles.length;
+   onPrice(price)}
+  catch(e){document.getElementById('status').textContent='Connection problem, retrying...'}}
+function onPrice(p){
+  const t=Math.floor(Date.now()/CANDLE_MS)*CANDLE_MS;
+  if(!cur||cur.t!==t){if(cur){candles.push(cur);if(candles.length>5000)candles.shift();save();evaluate()}
+   cur={t,o:p,h:p,l:p,c:p}}
+  else{cur.h=Math.max(cur.h,p);cur.l=Math.min(cur.l,p);cur.c=p}
+  document.getElementById('price').textContent='XAUUSD '+p.toFixed(2);
+  ftCheck(p)}
+
+function evaluate(){
+  if(candles.length<110){document.getElementById('vt').textContent='Collecting candles: '+candles.length+'/110';return}
+  const C=cols(candles),E=prep(C),i=candles.length-1,v=votesAt(C,i,E),n=count(v),side=sideOf(n);
+  const g=document.getElementById('sig');g.textContent=side||'WAIT';g.className='big '+(side==='SELL'?'sell':side==='BUY'?'buy':'');
+  const m=Math.max(n.b,n.s);document.getElementById('vt').textContent='Votes '+m+'/9 need '+NEED+' (buy '+n.b+' sell '+n.s+')';
+  const b=document.getElementById('bar');b.style.width=(m/9*100)+'%';b.style.background=n.s>n.b?'#ff4d4d':'#2ee66b';
+  document.getElementById('votes').innerHTML=Object.entries(v).map(([k,x])=>'<span class="v '+(x>0?'b':x<0?'s':'')+'">'+k+'</span>').join('');
+  if(side){const lv=levels(side,price,E.atr[i]);
+   document.getElementById('lv').innerHTML='Entry '+lv.entry.toFixed(2)+'<br>TP1 '+lv.tp1.toFixed(2)+' TP2 '+lv.tp2.toFixed(2)+' TP3 '+lv.tp3.toFixed(2)+'<br>SL '+lv.sl.toFixed(2);
+   if(!openT){openT={time:new Date().toISOString(),side,...lv};save()}}
+  else document.getElementById('lv').textContent='No signal'}
+
+showFT();runBT();evaluate();fetchPrice();setInterval(fetchPrice,5000);
+</script></body></html>
